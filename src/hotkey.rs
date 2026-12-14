@@ -1,6 +1,7 @@
 use crate::overlay::{WM_APP_CTRL_CANCEL, WM_APP_CTRL_DOWN, WM_APP_CTRL_UP};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LCONTROL, VK_MENU, VK_RCONTROL, VK_SHIFT,
 };
@@ -19,7 +20,15 @@ pub fn is_ctrl_held_cleanly() -> bool {
 
 pub fn install_hook(overlay_hwnd: HWND) -> windows::core::Result<HHOOK> {
     OVERLAY_HWND.store(overlay_hwnd.0 as isize, Ordering::SeqCst);
-    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0) }
+    unsafe {
+        let hmod = GetModuleHandleW(None)?;
+        SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(keyboard_proc),
+            HINSTANCE::from(hmod),
+            0,
+        )
+    }
 }
 
 pub fn remove_hook(hook: HHOOK) {
@@ -44,7 +53,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         let _ = PostMessageW(hwnd, WM_APP_CTRL_DOWN, WPARAM(0), LPARAM(0));
                     }
                 } else if CTRL_HELD.load(Ordering::SeqCst) {
-                    // Any other key pressed while holding Ctrl cancels voice activation
                     OTHER_KEY_PRESSED.store(true, Ordering::SeqCst);
                     let _ = PostMessageW(hwnd, WM_APP_CTRL_CANCEL, WPARAM(0), LPARAM(0));
 

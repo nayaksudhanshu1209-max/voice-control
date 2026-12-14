@@ -2,6 +2,7 @@ use crate::actions::{self, AppConfig};
 use crate::log_msg;
 use crate::overlay::{set_pill_status, PillKind};
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -12,8 +13,7 @@ use windows::Foundation::{AsyncStatus, IAsyncOperation, TimeSpan, TypedEventHand
 use windows::Globalization::Language;
 use windows::Media::SpeechRecognition::{
     SpeechRecognitionHypothesisGeneratedEventArgs, SpeechRecognitionResult,
-    SpeechRecognitionResultStatus, SpeechRecognizer, SpeechRecognizerState,
-    SpeechRecognizerStateChangedEventArgs,
+    SpeechRecognitionResultStatus, SpeechRecognizer,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
@@ -28,137 +28,144 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
     let (tx, rx) = mpsc::channel::<VoiceCmd>();
 
     thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-
-        let app_index = actions::build_app_index();
-        log_msg(&format!("Indexed {} Start Menu apps.", app_index.len()));
-
-        let hypothesis = Arc::new(Mutex::new(String::new()));
-        let mut recognizer = if config.hybrid_microsoft_online {
-            init_recognizer(Arc::clone(&hypothesis))
-        } else {
-            None
-        };
-
-        let mut active_op: Option<IAsyncOperation<SpeechRecognitionResult>> = None;
-
-        loop {
-            // 0% CPU when idle (blocking recv); fast 25ms poll only while actively listening
-            let next_cmd = if active_op.is_some() {
-                match rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(cmd) => Some(cmd),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match rx.recv() {
-                    Ok(cmd) => Some(cmd),
-                    Err(_) => break,
-                }
-            };
-
-            // Check if fast 350ms end-silence already finalized the command automatically
-            if let Some(ref op) = active_op {
-                if op.Status().unwrap_or(AsyncStatus::Error) != AsyncStatus::Started {
-                    let finished = active_op.take().unwrap();
-                    finish_recognition(finished, &hypothesis, &config, &app_index);
-                }
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
 
-            let Some(cmd) = next_cmd else {
-                continue;
-            };
+            let app_index = actions::build_app_index();
+            log_msg(&format!("Indexed {} Start Menu apps.", app_index.len()));
 
-            match cmd {
-                VoiceCmd::Start => {
-                    if let Some(old) = active_op.take() {
-                        let _ = old.Cancel();
-                    }
-                    if !config.hybrid_microsoft_online {
-                        set_pill_status(PillKind::Warning, "Speech disabled in config", 1200);
-                        continue;
-                    }
-                    if recognizer.is_none() {
-                        recognizer = init_recognizer(Arc::clone(&hypothesis));
-                    }
-                    let Some(ref rec) = recognizer else {
-                        set_pill_status(PillKind::Blocked, "Speech init failed (check log)", 1500);
-                        continue;
-                    };
+            let hypothesis = Arc::new(Mutex::new(String::new()));
+            // Lazy-init on first Ctrl hold so startup can never crash or lag
+            let mut recognizer: Option<SpeechRecognizer> = None;
+            let mut active_op: Option<IAsyncOperation<SpeechRecognitionResult>> = None;
 
-                    if let Ok(mut h) = hypothesis.lock() {
-                        h.clear();
+            loop {
+                let next_cmd = if active_op.is_some() {
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(cmd) => Some(cmd),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
+                } else {
+                    match rx.recv() {
+                        Ok(cmd) => Some(cmd),
+                        Err(_) => break,
+                    }
+                };
 
-                    match rec.RecognizeAsync() {
-                        Ok(op) => {
-                            active_op = Some(op);
-                            log_msg("Listening started (RecognizeAsync)...");
+                if let Some(ref op) = active_op {
+                    if op.Status().unwrap_or(AsyncStatus::Error) != AsyncStatus::Started {
+                        if let Some(finished) = active_op.take() {
+                            finish_recognition(finished, &hypothesis, &config, &app_index);
                         }
-                        Err(e) => {
-                            let code = e.code().0 as u32;
-                            log_msg(&format!("RecognizeAsync failed (0x{code:08X}): {e}"));
-                            if code == 0x80045509 {
-                                set_pill_status(
-                                    PillKind::Blocked,
-                                    "Turn ON Online Speech in Settings",
-                                    2000,
-                                );
-                            } else {
-                                set_pill_status(PillKind::Blocked, "Mic/Speech error (see log)", 1500);
+                    }
+                }
+
+                let Some(cmd) = next_cmd else {
+                    continue;
+                };
+
+                match cmd {
+                    VoiceCmd::Start => {
+                        if let Some(old) = active_op.take() {
+                            let _ = old.Cancel();
+                        }
+                        if !config.hybrid_microsoft_online {
+                            set_pill_status(PillKind::Warning, "Speech disabled in config", 1200);
+                            continue;
+                        }
+                        if recognizer.is_none() {
+                            set_pill_status(PillKind::Listening, "Starting mic...", 0);
+                            recognizer = init_recognizer(Arc::clone(&hypothesis));
+                            if recognizer.is_some() {
+                                set_pill_status(PillKind::Listening, "Listening...", 0);
                             }
-                            recognizer = None;
+                        }
+                        let Some(ref rec) = recognizer else {
+                            set_pill_status(
+                                PillKind::Blocked,
+                                "Speech init failed (Open Log)",
+                                1800,
+                            );
+                            continue;
+                        };
+
+                        if let Ok(mut h) = hypothesis.lock() {
+                            h.clear();
+                        }
+
+                        match rec.RecognizeAsync() {
+                            Ok(op) => {
+                                active_op = Some(op);
+                                log_msg("Listening started...");
+                            }
+                            Err(e) => {
+                                let code = e.code().0 as u32;
+                                log_msg(&format!("RecognizeAsync failed (0x{code:08X}): {e}"));
+                                if code == 0x80045509 {
+                                    set_pill_status(
+                                        PillKind::Blocked,
+                                        "Turn ON Online Speech in Settings",
+                                        2200,
+                                    );
+                                } else {
+                                    set_pill_status(
+                                        PillKind::Blocked,
+                                        "Mic error (Open Log)",
+                                        1800,
+                                    );
+                                }
+                                recognizer = None;
+                            }
                         }
                     }
-                }
 
-                VoiceCmd::Stop => {
-                    let Some(op) = active_op.take() else {
-                        continue;
-                    };
+                    VoiceCmd::Stop => {
+                        let Some(op) = active_op.take() else {
+                            continue;
+                        };
 
-                    // Ask WinRT to finalize immediately without blocking
-                    if let Some(ref rec) = recognizer {
-                        let _ = rec.StopRecognitionAsync();
+                        if let Some(ref rec) = recognizer {
+                            let _ = rec.StopRecognitionAsync();
+                        }
+
+                        set_pill_status(PillKind::Hearing, "Processing...", 0);
+
+                        let deadline = Instant::now() + Duration::from_millis(900);
+                        while op.Status().unwrap_or(AsyncStatus::Error) == AsyncStatus::Started
+                            && Instant::now() < deadline
+                        {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+
+                        if op.Status().unwrap_or(AsyncStatus::Error) == AsyncStatus::Started {
+                            let _ = op.Cancel();
+                            log_msg("Stop timeout reached; using live hypothesis.");
+                        }
+
+                        finish_recognition(op, &hypothesis, &config, &app_index);
                     }
 
-                    set_pill_status(PillKind::Hearing, "Processing...", 0);
-
-                    // Wait up to 900ms max so it can NEVER hang
-                    let deadline = Instant::now() + Duration::from_millis(900);
-                    while op.Status().unwrap_or(AsyncStatus::Error) == AsyncStatus::Started
-                        && Instant::now() < deadline
-                    {
-                        thread::sleep(Duration::from_millis(20));
+                    VoiceCmd::Cancel => {
+                        if let Some(op) = active_op.take() {
+                            let _ = op.Cancel();
+                        }
+                        if let Ok(mut h) = hypothesis.lock() {
+                            h.clear();
+                        }
                     }
 
-                    if op.Status().unwrap_or(AsyncStatus::Error) == AsyncStatus::Started {
-                        let _ = op.Cancel();
-                        log_msg("Stop timeout reached; using live hypothesis fallback.");
+                    VoiceCmd::Shutdown => {
+                        if let Some(op) = active_op.take() {
+                            let _ = op.Cancel();
+                        }
+                        break;
                     }
-
-                    finish_recognition(op, &hypothesis, &config, &app_index);
-                }
-
-                VoiceCmd::Cancel => {
-                    if let Some(op) = active_op.take() {
-                        let _ = op.Cancel();
-                    }
-                    if let Ok(mut h) = hypothesis.lock() {
-                        h.clear();
-                    }
-                }
-
-                VoiceCmd::Shutdown => {
-                    if let Some(op) = active_op.take() {
-                        let _ = op.Cancel();
-                    }
-                    break;
                 }
             }
-        }
+        }));
     });
 
     tx
@@ -184,7 +191,6 @@ fn finish_recognition(
         }
     }
 
-    // Fallback to live hypothesis if released mid-sentence
     if spoken.is_empty() {
         if let Ok(h) = hypothesis.lock() {
             if !h.trim().is_empty() {
@@ -215,18 +221,16 @@ fn finish_recognition(
 fn init_recognizer(hypothesis: Arc<Mutex<String>>) -> Option<SpeechRecognizer> {
     let rec = create_and_compile_recognizer()?;
 
-    // Tune timeouts for super-quick push-to-talk response
     if let Ok(timeouts) = rec.Timeouts() {
         let _ = timeouts.SetInitialSilenceTimeout(TimeSpan {
             Duration: 40_000_000, // 4.0s
         });
         let _ = timeouts.SetEndSilenceTimeout(TimeSpan {
-            Duration: 3_500_000, // 0.35s — snappy finish right after speaking
+            Duration: 3_500_000, // 0.35s
         });
         let _ = timeouts.SetBabbleTimeout(TimeSpan { Duration: 0 });
     }
 
-    // Show live recognized words on the pill while speaking
     let hyp_clone = Arc::clone(&hypothesis);
     let _ = rec.HypothesisGenerated(&TypedEventHandler::<
         SpeechRecognizer,
@@ -248,22 +252,7 @@ fn init_recognizer(hypothesis: Arc<Mutex<String>>) -> Option<SpeechRecognizer> {
         Ok(())
     }));
 
-    // Update pill as soon as Windows detects your voice
-    let _ = rec.StateChanged(&TypedEventHandler::<
-        SpeechRecognizer,
-        SpeechRecognizerStateChangedEventArgs,
-    >::new(move |_, args| {
-        if let Some(a) = args {
-            if let Ok(state) = a.State() {
-                if state == SpeechRecognizerState::SpeechDetected {
-                    set_pill_status(PillKind::Hearing, "Hearing you...", 0);
-                }
-            }
-        }
-        Ok(())
-    }));
-
-    log_msg("Microsoft SpeechRecognizer ready (fast RecognizeAsync mode).");
+    log_msg("Microsoft SpeechRecognizer ready.");
     Some(rec)
 }
 
@@ -292,7 +281,10 @@ fn create_and_compile_recognizer() -> Option<SpeechRecognizer> {
         Ok(res) => {
             log_msg(&format!(
                 "en-US compile failed: {}",
-                status_name(res.Status().unwrap_or(SpeechRecognitionResultStatus::Unknown))
+                status_name(
+                    res.Status()
+                        .unwrap_or(SpeechRecognitionResultStatus::Unknown)
+                )
             ));
             None
         }
