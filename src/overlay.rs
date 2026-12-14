@@ -1,7 +1,9 @@
 use crate::hotkey;
 use crate::log_msg;
 use crate::safety::{is_safe_to_listen, Blocklist};
+use crate::voice::VoiceCmd;
 use std::ffi::c_void;
+use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -38,11 +40,12 @@ const IDM_EXIT: usize = 1001;
 
 const TIMER_THRESHOLD: usize = 1;
 const TIMER_HIDE_BLOCKED: usize = 2;
-const HOLD_THRESHOLD_MS: u32 = 300;
 const PILL_WIDTH: i32 = 160;
 const PILL_HEIGHT: i32 = 44;
 
 static BLOCKLIST: OnceLock<Blocklist> = OnceLock::new();
+static VOICE_TX: OnceLock<Sender<VoiceCmd>> = OnceLock::new();
+static HOLD_THRESHOLD_MS: OnceLock<u32> = OnceLock::new();
 static mut OVERLAY_STATE: OverlayState = OverlayState::Hidden;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -52,8 +55,14 @@ enum OverlayState {
     Blocked,
 }
 
-pub fn create_overlay(blocklist: Blocklist) -> windows::core::Result<HWND> {
+pub fn create_overlay(
+    blocklist: Blocklist,
+    voice_tx: Sender<VoiceCmd>,
+    hold_threshold_ms: u32,
+) -> windows::core::Result<HWND> {
     let _ = BLOCKLIST.set(blocklist);
+    let _ = VOICE_TX.set(voice_tx);
+    let _ = HOLD_THRESHOLD_MS.set(hold_threshold_ms.max(100));
 
     unsafe {
         let hmodule = GetModuleHandleW(None)?;
@@ -213,7 +222,8 @@ unsafe extern "system" fn wnd_proc(
 
         WM_APP_CTRL_DOWN => {
             let _ = KillTimer(hwnd, TIMER_HIDE_BLOCKED);
-            SetTimer(hwnd, TIMER_THRESHOLD, HOLD_THRESHOLD_MS, None);
+            let ms = *HOLD_THRESHOLD_MS.get().unwrap_or(&300);
+            SetTimer(hwnd, TIMER_THRESHOLD, ms, None);
             LRESULT(0)
         }
 
@@ -222,6 +232,9 @@ unsafe extern "system" fn wnd_proc(
             if OVERLAY_STATE == OverlayState::Listening {
                 OVERLAY_STATE = OverlayState::Hidden;
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                if let Some(tx) = VOICE_TX.get() {
+                    let _ = tx.send(VoiceCmd::Cancel);
+                }
             }
             LRESULT(0)
         }
@@ -231,7 +244,9 @@ unsafe extern "system" fn wnd_proc(
             if OVERLAY_STATE == OverlayState::Listening {
                 OVERLAY_STATE = OverlayState::Hidden;
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                // Phase 2 hook: stop listening & process speech here
+                if let Some(tx) = VOICE_TX.get() {
+                    let _ = tx.send(VoiceCmd::Stop);
+                }
             }
             LRESULT(0)
         }
@@ -246,7 +261,9 @@ unsafe extern "system" fn wnd_proc(
                             OVERLAY_STATE = OverlayState::Listening;
                             let _ = InvalidateRect(hwnd, None, true);
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                            // Phase 2 hook: start Microsoft Hybrid speech here
+                            if let Some(tx) = VOICE_TX.get() {
+                                let _ = tx.send(VoiceCmd::Start);
+                            }
                         }
                         Err(reason) => {
                             log_msg(&reason);

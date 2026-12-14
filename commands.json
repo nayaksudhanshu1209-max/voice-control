@@ -1,5 +1,21 @@
 {
   "hold_threshold_ms": 300,
   "hybrid_microsoft_online": true,
-  "commands": []
+  "aliases": {
+    "youtube": "https://www.youtube.com",
+    "yt music": "https://music.youtube.com",
+    "youtube music": "https://music.youtube.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "gemini": "https://gemini.google.com",
+    "google": "https://www.google.com",
+    "whatsapp": "https://web.whatsapp.com"
+  },
+  "custom_commands": [
+    {
+      "phrase": "open my downloads",
+      "action": "hotkey",
+      "target": "ctrl+j"
+    }
+  ]
 }
