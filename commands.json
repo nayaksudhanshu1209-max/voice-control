@@ -1,6 +1,5 @@
 {
   "hold_threshold_ms": 300,
-  "hybrid_microsoft_online": true,
   "aliases": {
     "youtube": "https://www.youtube.com",
     "yt music": "https://music.youtube.com",

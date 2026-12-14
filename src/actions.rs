@@ -31,8 +31,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub struct AppConfig {
     #[serde(default = "default_threshold")]
     pub hold_threshold_ms: u32,
-    #[serde(default = "default_true")]
-    pub hybrid_microsoft_online: bool,
     #[serde(default)]
     pub aliases: HashMap<String, String>,
     #[serde(default)]
@@ -49,15 +47,11 @@ pub struct CustomCommand {
 fn default_threshold() -> u32 {
     300
 }
-fn default_true() -> bool {
-    true
-}
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             hold_threshold_ms: 300,
-            hybrid_microsoft_online: true,
             aliases: HashMap::new(),
             custom_commands: Vec::new(),
         }
