@@ -9,6 +9,7 @@ mod voice;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HMODULE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -23,6 +24,14 @@ use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+
+pub static LAST_STEP: AtomicU32 = AtomicU32::new(0);
+pub static LAST_MSG: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_breadcrumb(step: u32, msg: u32) {
+    LAST_STEP.store(step, Ordering::SeqCst);
+    LAST_MSG.store(msg, Ordering::SeqCst);
+}
 
 pub fn app_dir() -> PathBuf {
     std::env::current_exe()
@@ -40,10 +49,15 @@ pub fn log_msg(msg: &str) {
 
 unsafe extern "system" fn crash_handler(info: *const EXCEPTION_POINTERS) -> i32 {
     let tid = GetCurrentThreadId();
+    let step = LAST_STEP.load(Ordering::SeqCst);
+    let msg = LAST_MSG.load(Ordering::SeqCst);
+
     if !info.is_null() && !(*info).ExceptionRecord.is_null() {
         let rec = &*(*info).ExceptionRecord;
         let code = rec.ExceptionCode.0 as u32;
         let addr = rec.ExceptionAddress as usize;
+        let rw = rec.ExceptionInformation[0];
+        let fault_addr = rec.ExceptionInformation[1];
 
         let mut mod_name = String::from("unknown");
         let mut offset = 0usize;
@@ -65,12 +79,14 @@ unsafe extern "system" fn crash_handler(info: *const EXCEPTION_POINTERS) -> i32 
         }
 
         log_msg(&format!(
-            "CRASH [tid={tid}]: 0x{code:08X} at {mod_name}+0x{offset:X} (0x{addr:X})"
+            "CRASH [tid={tid} step={step} msg=0x{msg:04X}]: 0x{code:08X} at {mod_name}+0x{offset:X} (rw={rw} fault=0x{fault_addr:X})"
         ));
     } else {
-        log_msg(&format!("CRASH [tid={tid}]: Unhandled Windows exception"));
+        log_msg(&format!(
+            "CRASH [tid={tid} step={step} msg=0x{msg:04X}]: Unhandled Windows exception"
+        ));
     }
-    0 // EXCEPTION_CONTINUE_SEARCH
+    0
 }
 
 fn main() {
@@ -81,7 +97,6 @@ fn main() {
     unsafe {
         SetUnhandledExceptionFilter(Some(crash_handler));
 
-        // Single-instance guard: exit immediately if already running
         let mutex = CreateMutexW(None, false, w!("Local\\VoiceControlSingleInstanceMutex"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = mutex {

@@ -2,6 +2,7 @@ use crate::app_dir;
 use crate::hotkey;
 use crate::log_msg;
 use crate::safety::{is_safe_to_listen, Blocklist};
+use crate::set_breadcrumb;
 use crate::voice::VoiceCmd;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -191,8 +192,9 @@ pub fn remove_tray_icon(hwnd: HWND) {
 }
 
 unsafe fn show_tray_menu(hwnd: HWND) {
+    set_breadcrumb(30, 0);
     if let Ok(menu) = CreatePopupMenu() {
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Voice Control — Running"));
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Voice Control - Running"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, w!("Open Log"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
@@ -212,13 +214,21 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         }
         let _ = DestroyMenu(menu);
     }
+    set_breadcrumb(31, 0);
 }
 
 pub fn run_message_loop() {
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            set_breadcrumb(1, 0);
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
+            set_breadcrumb(2, msg.message);
             let _ = TranslateMessage(&msg);
+            set_breadcrumb(3, msg.message);
             DispatchMessageW(&msg);
         }
     }
@@ -239,6 +249,7 @@ unsafe fn calc_bottom_center_pos() -> (i32, i32) {
 }
 
 unsafe fn apply_pill_state(hwnd: HWND) {
+    set_breadcrumb(40, 0);
     let (kind, auto_hide) = if let Ok(st) = pill_state().lock() {
         (st.kind, st.auto_hide_ms)
     } else {
@@ -258,6 +269,7 @@ unsafe fn apply_pill_state(hwnd: HWND) {
     if auto_hide > 0 {
         SetTimer(hwnd, TIMER_AUTO_HIDE, auto_hide, None);
     }
+    set_breadcrumb(41, 0);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -266,6 +278,7 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    set_breadcrumb(20, msg);
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
@@ -391,6 +404,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_PAINT => {
+            set_breadcrumb(50, msg);
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
 
@@ -473,6 +487,7 @@ unsafe extern "system" fn wnd_proc(
             SelectObject(hdc, old_font);
             let _ = DeleteObject(font);
             let _ = EndPaint(hwnd, &ps);
+            set_breadcrumb(51, msg);
             LRESULT(0)
         }
 
@@ -480,6 +495,9 @@ unsafe extern "system" fn wnd_proc(
             remove_tray_icon(hwnd);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            set_breadcrumb(21, msg);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
