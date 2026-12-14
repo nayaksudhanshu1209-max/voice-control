@@ -37,7 +37,6 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
             log_msg(&format!("Indexed {} Start Menu apps.", app_index.len()));
 
             let hypothesis = Arc::new(Mutex::new(String::new()));
-            // Lazy-init on first Ctrl hold so startup can never crash or lag
             let mut recognizer: Option<SpeechRecognizer> = None;
             let mut active_op: Option<IAsyncOperation<SpeechRecognitionResult>> = None;
 
@@ -99,24 +98,12 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                         match rec.RecognizeAsync() {
                             Ok(op) => {
                                 active_op = Some(op);
-                                log_msg("Listening started...");
+                                log_msg("RecognizeAsync started...");
                             }
                             Err(e) => {
                                 let code = e.code().0 as u32;
                                 log_msg(&format!("RecognizeAsync failed (0x{code:08X}): {e}"));
-                                if code == 0x80045509 {
-                                    set_pill_status(
-                                        PillKind::Blocked,
-                                        "Turn ON Online Speech in Settings",
-                                        2200,
-                                    );
-                                } else {
-                                    set_pill_status(
-                                        PillKind::Blocked,
-                                        "Mic error (Open Log)",
-                                        1800,
-                                    );
-                                }
+                                show_speech_error_pill(code);
                                 recognizer = None;
                             }
                         }
@@ -177,17 +164,45 @@ fn finish_recognition(
     config: &AppConfig,
     app_index: &HashMap<String, PathBuf>,
 ) {
+    let status = op.Status().unwrap_or(AsyncStatus::Error);
     let mut spoken = String::new();
 
-    if op.Status().ok() == Some(AsyncStatus::Completed) {
-        if let Ok(res) = op.GetResults() {
-            let status = res.Status().unwrap_or(SpeechRecognitionResultStatus::Unknown);
-            if status != SpeechRecognitionResultStatus::Success {
-                log_msg(&format!("Result status: {}", status_name(status)));
+    match status {
+        AsyncStatus::Completed => match op.GetResults() {
+            Ok(res) => {
+                let res_status = res.Status().unwrap_or(SpeechRecognitionResultStatus::Unknown);
+                if res_status != SpeechRecognitionResultStatus::Success {
+                    log_msg(&format!("Speech result status: {}", status_name(res_status)));
+                }
+                if let Ok(txt) = res.Text() {
+                    spoken = txt.to_string().trim().to_string();
+                }
             }
-            if let Ok(txt) = res.Text() {
-                spoken = txt.to_string().trim().to_string();
+            Err(e) => {
+                let code = e.code().0 as u32;
+                log_msg(&format!("GetResults failed (0x{code:08X}): {e}"));
+                show_speech_error_pill(code);
+                return;
             }
+        },
+        AsyncStatus::Error => match op.GetResults() {
+            Err(e) => {
+                let code = e.code().0 as u32;
+                log_msg(&format!("RecognizeAsync async error (0x{code:08X}): {e}"));
+                show_speech_error_pill(code);
+                return;
+            }
+            Ok(_) => {
+                log_msg("RecognizeAsync ended with AsyncStatus::Error (no HRESULT).");
+                set_pill_status(PillKind::Blocked, "Speech error (Open Log)", 1800);
+                return;
+            }
+        },
+        AsyncStatus::Canceled => {
+            log_msg("RecognizeAsync canceled.");
+        }
+        _ => {
+            log_msg("RecognizeAsync ended in unexpected state.");
         }
     }
 
@@ -215,6 +230,14 @@ fn finish_recognition(
         set_pill_status(PillKind::Success, &format!("✓ {spoken}"), 1100);
     } else {
         set_pill_status(PillKind::Warning, &format!("? {spoken}"), 1400);
+    }
+}
+
+fn show_speech_error_pill(code: u32) {
+    match code {
+        0x80045509 => set_pill_status(PillKind::Blocked, "Enable Online Speech", 2200),
+        0x80070005 => set_pill_status(PillKind::Blocked, "Allow Mic in Privacy", 2200),
+        _ => set_pill_status(PillKind::Blocked, &format!("Err 0x{code:08X}"), 2200),
     }
 }
 
