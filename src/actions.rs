@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE,
@@ -106,14 +106,14 @@ fn scan_lnk_dir(dir: &Path, index: &mut HashMap<String, PathBuf>) {
     }
 }
 
-pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String, PathBuf>) {
+pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String, PathBuf>) -> bool {
     let cleaned = raw
         .trim()
         .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
         .trim();
     let cmd = cleaned.to_lowercase();
     if cmd.is_empty() {
-        return;
+        return false;
     }
 
     // 1. User custom commands from commands.json
@@ -123,16 +123,16 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
                 "url" | "open" => open_target(&custom.target),
                 "hotkey" => send_hotkey_string(&custom.target),
                 "type" => type_unicode(&custom.target),
-                _ => {}
+                _ => return false,
             }
-            return;
+            return true;
         }
     }
 
-    // 2. Direct typing into focused box (preserves original capitalization)
+    // 2. Direct typing into focused box
     if let Some(rest) = strip_prefix_ci(cleaned, "type ") {
         type_unicode(rest);
-        return;
+        return true;
     }
 
     // 3. System toggles: Dark Mode, Light Mode, Desktop Icons
@@ -141,7 +141,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
         "turn on dark mode" | "enable dark mode" | "dark mode" | "dark mode on"
     ) {
         set_dark_mode(true);
-        return;
+        return true;
     }
     if matches!(
         cmd.as_str(),
@@ -152,49 +152,49 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
             | "dark mode off"
     ) {
         set_dark_mode(false);
-        return;
+        return true;
     }
     if matches!(
         cmd.as_str(),
         "show desktop icons" | "hide desktop icons" | "toggle desktop icons"
     ) {
         toggle_desktop_icons();
-        return;
+        return true;
     }
     if matches!(cmd.as_str(), "show desktop" | "minimize all") {
         send_combo(&[VK_LWIN.0, 'D' as u16]);
-        return;
+        return true;
     }
 
     // 4. Scrolling & Page Navigation
     match cmd.as_str() {
         "scroll down" => {
             scroll_wheel(-4);
-            return;
+            return true;
         }
         "scroll up" => {
             scroll_wheel(4);
-            return;
+            return true;
         }
         "scroll top" | "go to top" => {
             send_key(VK_HOME.0);
-            return;
+            return true;
         }
         "scroll bottom" | "go to bottom" => {
             send_key(VK_END.0);
-            return;
+            return true;
         }
         "press enter" | "enter" => {
             send_key(VK_RETURN.0);
-            return;
+            return true;
         }
         "arrow up" => {
             send_key(VK_UP.0);
-            return;
+            return true;
         }
         "arrow down" => {
             send_key(VK_DOWN.0);
-            return;
+            return true;
         }
         _ => {}
     }
@@ -203,59 +203,59 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
     match cmd.as_str() {
         "close tab" => {
             send_combo(&[VK_CONTROL.0, 'W' as u16]);
-            return;
+            return true;
         }
         "new tab" => {
             send_combo(&[VK_CONTROL.0, 'T' as u16]);
-            return;
+            return true;
         }
         "reopen tab" | "reopen closed tab" => {
             send_combo(&[VK_CONTROL.0, VK_SHIFT.0, 'T' as u16]);
-            return;
+            return true;
         }
         "open downloads" | "downloads" => {
             send_combo(&[VK_CONTROL.0, 'J' as u16]);
-            return;
+            return true;
         }
         "open history" | "history" => {
             send_combo(&[VK_CONTROL.0, 'H' as u16]);
-            return;
+            return true;
         }
         "next tab" => {
             send_combo(&[VK_CONTROL.0, VK_TAB.0]);
-            return;
+            return true;
         }
         "previous tab" | "last tab" => {
             send_combo(&[VK_CONTROL.0, VK_SHIFT.0, VK_TAB.0]);
-            return;
+            return true;
         }
         "refresh" | "reload" | "refresh page" => {
             send_key(VK_F5.0);
-            return;
+            return true;
         }
         "go back" | "back" => {
             send_combo(&[VK_MENU.0, VK_LEFT.0]);
-            return;
+            return true;
         }
         "go forward" | "forward" => {
             send_combo(&[VK_MENU.0, VK_RIGHT.0]);
-            return;
+            return true;
         }
         "zoom in" => {
             send_combo(&[VK_CONTROL.0, VK_ADD.0]);
-            return;
+            return true;
         }
         "zoom out" => {
             send_combo(&[VK_CONTROL.0, VK_SUBTRACT.0]);
-            return;
+            return true;
         }
         "fullscreen" | "full screen" => {
             send_key(VK_F11.0);
-            return;
+            return true;
         }
         "close window" => {
             send_combo(&[VK_MENU.0, VK_F4.0]);
-            return;
+            return true;
         }
         "minimize" | "minimize window" => {
             unsafe {
@@ -264,7 +264,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 }
             }
-            return;
+            return true;
         }
         "maximize" | "maximize window" => {
             unsafe {
@@ -273,7 +273,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 }
             }
-            return;
+            return true;
         }
         _ => {}
     }
@@ -286,7 +286,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
     {
         if let Some(digit) = parse_tab_digit(tab_str.trim()) {
             send_combo(&[VK_CONTROL.0, (b'0' + digit) as u16]);
-            return;
+            return true;
         }
     }
 
@@ -294,31 +294,31 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
     match cmd.as_str() {
         "pause" | "play" | "play pause" => {
             send_key(VK_MEDIA_PLAY_PAUSE.0);
-            return;
+            return true;
         }
         "next track" | "next song" => {
             send_key(VK_MEDIA_NEXT_TRACK.0);
-            return;
+            return true;
         }
         "previous track" | "previous song" => {
             send_key(VK_MEDIA_PREV_TRACK.0);
-            return;
+            return true;
         }
         "mute" | "unmute" | "mute volume" => {
             send_key(VK_VOLUME_MUTE.0);
-            return;
+            return true;
         }
         "volume up" => {
             for _ in 0..3 {
                 send_key(VK_VOLUME_UP.0);
             }
-            return;
+            return true;
         }
         "volume down" => {
             for _ in 0..3 {
                 send_key(VK_VOLUME_DOWN.0);
             }
-            return;
+            return true;
         }
         _ => {}
     }
@@ -330,7 +330,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
         .or_else(|| cmd.strip_prefix("google "))
     {
         open_target(&format!("https://www.google.com/search?q={}", url_encode(q)));
-        return;
+        return true;
     }
 
     if let Some(q) = cmd
@@ -342,7 +342,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
             "https://www.youtube.com/results?search_query={}",
             url_encode(q)
         ));
-        return;
+        return true;
     }
 
     if let Some(ch) = cmd
@@ -353,7 +353,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
             "https://www.youtube.com/results?search_query={}&sp=EgIQAg%3D%3D",
             url_encode(ch)
         ));
-        return;
+        return true;
     }
 
     if let Some(q) = cmd
@@ -368,7 +368,7 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
             "https://music.youtube.com/search?q={}",
             url_encode(q)
         ));
-        return;
+        return true;
     }
 
     if let Some(q) = cmd
@@ -377,10 +377,10 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
         .and_then(|s| s.strip_suffix(" on spotify"))
     {
         open_target(&format!("spotify:search:{}", url_encode(q)));
-        return;
+        return true;
     }
 
-    // 8. Windows Settings ("open wifi on settings" / "open bluetooth settings")
+    // 8. Windows Settings
     if let Some(setting) = cmd
         .strip_prefix("open ")
         .and_then(|s| {
@@ -392,33 +392,35 @@ pub fn execute_command(raw: &str, config: &AppConfig, app_index: &HashMap<String
     {
         if let Some(uri) = map_windows_setting(setting.trim()) {
             open_target(uri);
-            return;
+            return true;
         }
     }
 
     // 9. Close {app}
     if let Some(app_name) = cmd.strip_prefix("close ") {
         close_app_by_name(app_name.trim());
-        return;
+        return true;
     }
 
     // 10. Open {app / website}
     if let Some(target) = cmd.strip_prefix("open ") {
-        open_app_or_alias(target.trim(), config, app_index);
-        return;
+        return open_app_or_alias(target.trim(), config, app_index);
     }
 
     log_msg(&format!("No matching command for: \"{cmd}\""));
+    false
 }
 
-fn open_app_or_alias(target: &str, config: &AppConfig, app_index: &HashMap<String, PathBuf>) {
-    // A. User aliases in commands.json
+fn open_app_or_alias(
+    target: &str,
+    config: &AppConfig,
+    app_index: &HashMap<String, PathBuf>,
+) -> bool {
     if let Some(val) = config.aliases.get(target) {
         open_target(val);
-        return;
+        return true;
     }
 
-    // B. Built-in Windows & common apps
     let builtin = match target {
         "settings" | "setting" => Some("ms-settings:"),
         "notepad" => Some("notepad.exe"),
@@ -439,20 +441,20 @@ fn open_app_or_alias(target: &str, config: &AppConfig, app_index: &HashMap<Strin
     };
     if let Some(uri) = builtin {
         open_target(uri);
-        return;
+        return true;
     }
 
-    // C. Exact or partial match in Start Menu .lnk index
     if let Some(path) = app_index.get(target) {
         open_target(&path.to_string_lossy());
-        return;
+        return true;
     }
     if let Some((_, path)) = app_index.iter().find(|(k, _)| k.contains(target)) {
         open_target(&path.to_string_lossy());
-        return;
+        return true;
     }
 
     log_msg(&format!("App not found: \"{target}\""));
+    false
 }
 
 fn map_windows_setting(name: &str) -> Option<&'static str> {
@@ -598,8 +600,7 @@ fn close_app_by_name(target: &str) {
                     )
                     .is_ok()
                     {
-                        let exe = String::from_utf16_lossy(&buf[..n as usize])
-                            .to_lowercase();
+                        let exe = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
                         let fname = exe.rsplit('\\').next().unwrap_or("");
                         if fname.contains(data.query) {
                             matched = true;
@@ -612,7 +613,7 @@ fn close_app_by_name(target: &str) {
 
         if matched {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            return BOOL(0); // Stop after closing the matching window
+            return BOOL(0);
         }
         BOOL(1)
     }

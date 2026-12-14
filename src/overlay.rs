@@ -1,58 +1,99 @@
+use crate::app_dir;
 use crate::hotkey;
 use crate::log_msg;
 use crate::safety::{is_safe_to_listen, Blocklist};
 use crate::voice::VoiceCmd;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
     DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-    TRANSPARENT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, ShowWindow, SystemParametersInfoW,
-    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDI_APPLICATION,
-    LWA_ALPHA, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
+    IDI_APPLICATION, LWA_ALPHA, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub const WM_APP_CTRL_DOWN: u32 = WM_APP + 1;
 pub const WM_APP_CTRL_UP: u32 = WM_APP + 2;
 pub const WM_APP_CTRL_CANCEL: u32 = WM_APP + 3;
+const WM_APP_UPDATE_PILL: u32 = WM_APP + 4;
 const WM_APP_TRAY: u32 = WM_APP + 10;
 
 const TRAY_ICON_ID: u32 = 1;
 const IDM_EXIT: usize = 1001;
+const IDM_OPEN_LOG: usize = 1002;
 
 const TIMER_THRESHOLD: usize = 1;
-const TIMER_HIDE_BLOCKED: usize = 2;
-const PILL_WIDTH: i32 = 160;
+const TIMER_AUTO_HIDE: usize = 2;
+const PILL_WIDTH: i32 = 280;
 const PILL_HEIGHT: i32 = 44;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum PillKind {
+    Hidden,
+    Listening,
+    Hearing,
+    Success,
+    Warning,
+    Blocked,
+}
+
+struct PillState {
+    kind: PillKind,
+    text: String,
+    auto_hide_ms: u32,
+}
+
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static BLOCKLIST: OnceLock<Blocklist> = OnceLock::new();
 static VOICE_TX: OnceLock<Sender<VoiceCmd>> = OnceLock::new();
 static HOLD_THRESHOLD_MS: OnceLock<u32> = OnceLock::new();
-static mut OVERLAY_STATE: OverlayState = OverlayState::Hidden;
+static PILL_STATE: OnceLock<Mutex<PillState>> = OnceLock::new();
 
-#[derive(Clone, Copy, PartialEq)]
-enum OverlayState {
-    Hidden,
-    Listening,
-    Blocked,
+fn pill_state() -> &'static Mutex<PillState> {
+    PILL_STATE.get_or_init(|| {
+        Mutex::new(PillState {
+            kind: PillKind::Hidden,
+            text: String::new(),
+            auto_hide_ms: 0,
+        })
+    })
+}
+
+/// Thread-safe live pill update callable from voice.rs
+pub fn set_pill_status(kind: PillKind, text: &str, auto_hide_ms: u32) {
+    if let Ok(mut st) = pill_state().lock() {
+        st.kind = kind;
+        st.text = text.to_string();
+        st.auto_hide_ms = auto_hide_ms;
+    }
+    let raw = OVERLAY_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_APP_UPDATE_PILL, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 pub fn create_overlay(
@@ -107,9 +148,11 @@ pub fn create_overlay(
             None,
         )?;
 
+        OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
         let rgn = CreateRoundRectRgn(0, 0, PILL_WIDTH + 1, PILL_HEIGHT + 1, PILL_HEIGHT, PILL_HEIGHT);
         SetWindowRgn(hwnd, rgn, true);
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 232, LWA_ALPHA)?;
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 236, LWA_ALPHA)?;
 
         add_tray_icon(hwnd, app_icon);
 
@@ -152,6 +195,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     if let Ok(menu) = CreatePopupMenu() {
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Voice Control — Running"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, w!("Open Log"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
 
         let mut pt = POINT::default();
@@ -195,6 +239,28 @@ unsafe fn calc_bottom_center_pos() -> (i32, i32) {
     (x, y)
 }
 
+unsafe fn apply_pill_state(hwnd: HWND) {
+    let (kind, auto_hide) = if let Ok(st) = pill_state().lock() {
+        (st.kind, st.auto_hide_ms)
+    } else {
+        (PillKind::Hidden, 0)
+    };
+
+    let _ = KillTimer(hwnd, TIMER_AUTO_HIDE);
+
+    if kind == PillKind::Hidden {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+
+    let _ = InvalidateRect(hwnd, None, true);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+    if auto_hide > 0 {
+        SetTimer(hwnd, TIMER_AUTO_HIDE, auto_hide, None);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -213,15 +279,39 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_COMMAND => {
-            if (wparam.0 & 0xFFFF) == IDM_EXIT {
-                remove_tray_icon(hwnd);
-                PostQuitMessage(0);
+            match wparam.0 & 0xFFFF {
+                IDM_OPEN_LOG => {
+                    let log_path = app_dir().join("voice_control.log");
+                    let wide: Vec<u16> = log_path
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        PCWSTR(wide.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                IDM_EXIT => {
+                    remove_tray_icon(hwnd);
+                    PostQuitMessage(0);
+                }
+                _ => {}
             }
             LRESULT(0)
         }
 
+        WM_APP_UPDATE_PILL => {
+            apply_pill_state(hwnd);
+            LRESULT(0)
+        }
+
         WM_APP_CTRL_DOWN => {
-            let _ = KillTimer(hwnd, TIMER_HIDE_BLOCKED);
+            let _ = KillTimer(hwnd, TIMER_AUTO_HIDE);
             let ms = *HOLD_THRESHOLD_MS.get().unwrap_or(&300);
             SetTimer(hwnd, TIMER_THRESHOLD, ms, None);
             LRESULT(0)
@@ -229,8 +319,15 @@ unsafe extern "system" fn wnd_proc(
 
         WM_APP_CTRL_CANCEL => {
             let _ = KillTimer(hwnd, TIMER_THRESHOLD);
-            if OVERLAY_STATE == OverlayState::Listening {
-                OVERLAY_STATE = OverlayState::Hidden;
+            let was_active = pill_state()
+                .lock()
+                .map(|st| matches!(st.kind, PillKind::Listening | PillKind::Hearing))
+                .unwrap_or(false);
+            if was_active {
+                if let Ok(mut st) = pill_state().lock() {
+                    st.kind = PillKind::Hidden;
+                    st.auto_hide_ms = 0;
+                }
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 if let Some(tx) = VOICE_TX.get() {
                     let _ = tx.send(VoiceCmd::Cancel);
@@ -241,9 +338,11 @@ unsafe extern "system" fn wnd_proc(
 
         WM_APP_CTRL_UP => {
             let _ = KillTimer(hwnd, TIMER_THRESHOLD);
-            if OVERLAY_STATE == OverlayState::Listening {
-                OVERLAY_STATE = OverlayState::Hidden;
-                let _ = ShowWindow(hwnd, SW_HIDE);
+            let was_active = pill_state()
+                .lock()
+                .map(|st| matches!(st.kind, PillKind::Listening | PillKind::Hearing))
+                .unwrap_or(false);
+            if was_active {
                 if let Some(tx) = VOICE_TX.get() {
                     let _ = tx.send(VoiceCmd::Stop);
                 }
@@ -258,28 +357,34 @@ unsafe extern "system" fn wnd_proc(
                     let bl = BLOCKLIST.get().expect("blocklist initialized");
                     match is_safe_to_listen(bl) {
                         Ok(()) => {
-                            OVERLAY_STATE = OverlayState::Listening;
-                            let _ = InvalidateRect(hwnd, None, true);
-                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            if let Ok(mut st) = pill_state().lock() {
+                                st.kind = PillKind::Listening;
+                                st.text = "Listening...".into();
+                                st.auto_hide_ms = 0;
+                            }
+                            apply_pill_state(hwnd);
                             if let Some(tx) = VOICE_TX.get() {
                                 let _ = tx.send(VoiceCmd::Start);
                             }
                         }
                         Err(reason) => {
                             log_msg(&reason);
-                            OVERLAY_STATE = OverlayState::Blocked;
-                            let _ = InvalidateRect(hwnd, None, true);
-                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                            SetTimer(hwnd, TIMER_HIDE_BLOCKED, 550, None);
+                            if let Ok(mut st) = pill_state().lock() {
+                                st.kind = PillKind::Blocked;
+                                st.text = "Blocked (protected)".into();
+                                st.auto_hide_ms = 650;
+                            }
+                            apply_pill_state(hwnd);
                         }
                     }
                 }
-            } else if wparam.0 == TIMER_HIDE_BLOCKED {
-                let _ = KillTimer(hwnd, TIMER_HIDE_BLOCKED);
-                if OVERLAY_STATE == OverlayState::Blocked {
-                    OVERLAY_STATE = OverlayState::Hidden;
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if wparam.0 == TIMER_AUTO_HIDE {
+                let _ = KillTimer(hwnd, TIMER_AUTO_HIDE);
+                if let Ok(mut st) = pill_state().lock() {
+                    st.kind = PillKind::Hidden;
+                    st.auto_hide_ms = 0;
                 }
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
             LRESULT(0)
         }
@@ -298,9 +403,19 @@ unsafe extern "system" fn wnd_proc(
             FillRect(hdc, &rect, bg_brush);
             let _ = DeleteObject(bg_brush);
 
-            let (accent, label) = match OVERLAY_STATE {
-                OverlayState::Blocked => (COLORREF(0x004444EF), "Blocked"),
-                _ => (COLORREF(0x00F8BD38), "Listening..."),
+            let (kind, label) = if let Ok(st) = pill_state().lock() {
+                (st.kind, st.text.clone())
+            } else {
+                (PillKind::Listening, "Listening...".into())
+            };
+
+            let accent = match kind {
+                PillKind::Listening => COLORREF(0x00F8BD38), // Cyan
+                PillKind::Hearing => COLORREF(0x0081B910),   // Emerald
+                PillKind::Success => COLORREF(0x005EC522),   // Green
+                PillKind::Warning => COLORREF(0x000B9EF5),   // Amber
+                PillKind::Blocked => COLORREF(0x004444EF),   // Red
+                PillKind::Hidden => COLORREF(0x00F8BD38),
             };
 
             let mic_brush = CreateSolidBrush(accent);
@@ -320,7 +435,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = DeleteObject(mic_pen);
 
             let font = CreateFontW(
-                18,
+                17,
                 0,
                 0,
                 0,
@@ -342,7 +457,7 @@ unsafe extern "system" fn wnd_proc(
             let mut text_rect = RECT {
                 left: 44,
                 top: 0,
-                right: PILL_WIDTH - 12,
+                right: PILL_WIDTH - 14,
                 bottom: PILL_HEIGHT,
             };
             let mut wide: Vec<u16> = label.encode_utf16().collect();
@@ -350,7 +465,7 @@ unsafe extern "system" fn wnd_proc(
                 hdc,
                 &mut wide,
                 &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
 
             SelectObject(hdc, old_font);
