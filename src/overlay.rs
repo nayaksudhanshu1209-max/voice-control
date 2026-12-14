@@ -477,12 +477,14 @@ unsafe extern "system" fn wnd_proc(
             };
             let display: String = label.chars().take(28).collect();
             let mut wide: Vec<u16> = display.encode_utf16().collect();
-            DrawTextW(
-                hdc,
-                &mut wide,
-                &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
+            if !wide.is_empty() {
+                DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut text_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
 
             SelectObject(hdc, old_font);
             let _ = DeleteObject(font);
