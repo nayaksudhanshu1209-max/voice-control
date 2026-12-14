@@ -1,0 +1,21 @@
+{
+  "processes": [
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "1password.exe",
+    "credentialuibroker.exe",
+    "taskmgr.exe",
+    "regedit.exe"
+  ],
+  "title_keywords": [
+    "sign in",
+    "log in",
+    "login",
+    "password",
+    "enter otp",
+    "bank",
+    "payment",
+    "checkout"
+  ]
+}

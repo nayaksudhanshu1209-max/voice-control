@@ -13,8 +13,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
     DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -81,7 +81,6 @@ fn pill_state() -> &'static Mutex<PillState> {
     })
 }
 
-/// Thread-safe live pill update callable from voice.rs
 pub fn set_pill_status(kind: PillKind, text: &str, auto_hide_ms: u32) {
     if let Ok(mut st) = pill_state().lock() {
         st.kind = kind;
@@ -354,9 +353,11 @@ unsafe extern "system" fn wnd_proc(
             if wparam.0 == TIMER_THRESHOLD {
                 let _ = KillTimer(hwnd, TIMER_THRESHOLD);
                 if hotkey::is_ctrl_held_cleanly() {
+                    log_msg("Ctrl threshold reached -> checking safety...");
                     let bl = BLOCKLIST.get().expect("blocklist initialized");
                     match is_safe_to_listen(bl) {
                         Ok(()) => {
+                            log_msg("Safety OK -> showing pill.");
                             if let Ok(mut st) = pill_state().lock() {
                                 st.kind = PillKind::Listening;
                                 st.text = "Listening...".into();
@@ -410,11 +411,11 @@ unsafe extern "system" fn wnd_proc(
             };
 
             let accent = match kind {
-                PillKind::Listening => COLORREF(0x00F8BD38), // Cyan
-                PillKind::Hearing => COLORREF(0x0081B910),   // Emerald
-                PillKind::Success => COLORREF(0x005EC522),   // Green
-                PillKind::Warning => COLORREF(0x000B9EF5),   // Amber
-                PillKind::Blocked => COLORREF(0x004444EF),   // Red
+                PillKind::Listening => COLORREF(0x00F8BD38),
+                PillKind::Hearing => COLORREF(0x0081B910),
+                PillKind::Success => COLORREF(0x005EC522),
+                PillKind::Warning => COLORREF(0x000B9EF5),
+                PillKind::Blocked => COLORREF(0x004444EF),
                 PillKind::Hidden => COLORREF(0x00F8BD38),
             };
 
@@ -460,12 +461,13 @@ unsafe extern "system" fn wnd_proc(
                 right: PILL_WIDTH - 14,
                 bottom: PILL_HEIGHT,
             };
-            let mut wide: Vec<u16> = label.encode_utf16().collect();
+            let display: String = label.chars().take(28).collect();
+            let mut wide: Vec<u16> = display.encode_utf16().collect();
             DrawTextW(
                 hdc,
                 &mut wide,
                 &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
 
             SelectObject(hdc, old_font);

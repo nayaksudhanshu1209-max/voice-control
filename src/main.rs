@@ -9,13 +9,17 @@ mod voice;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HMODULE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::Debug::{
     SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -35,14 +39,36 @@ pub fn log_msg(msg: &str) {
 }
 
 unsafe extern "system" fn crash_handler(info: *const EXCEPTION_POINTERS) -> i32 {
+    let tid = GetCurrentThreadId();
     if !info.is_null() && !(*info).ExceptionRecord.is_null() {
-        let code = (*(*info).ExceptionRecord).ExceptionCode.0 as u32;
-        let addr = (*(*info).ExceptionRecord).ExceptionAddress as usize;
+        let rec = &*(*info).ExceptionRecord;
+        let code = rec.ExceptionCode.0 as u32;
+        let addr = rec.ExceptionAddress as usize;
+
+        let mut mod_name = String::from("unknown");
+        let mut offset = 0usize;
+        let mut hmod = HMODULE::default();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(addr as *const u16),
+            &mut hmod,
+        )
+        .is_ok()
+        {
+            let mut buf = [0u16; 260];
+            let len = GetModuleFileNameW(hmod, &mut buf) as usize;
+            if len > 0 {
+                let full = String::from_utf16_lossy(&buf[..len]);
+                mod_name = full.rsplit('\\').next().unwrap_or(&full).to_string();
+                offset = addr.saturating_sub(hmod.0 as usize);
+            }
+        }
+
         log_msg(&format!(
-            "CRASH: Unhandled Windows exception 0x{code:08X} at 0x{addr:X}"
+            "CRASH [tid={tid}]: 0x{code:08X} at {mod_name}+0x{offset:X} (0x{addr:X})"
         ));
     } else {
-        log_msg("CRASH: Unhandled Windows exception");
+        log_msg(&format!("CRASH [tid={tid}]: Unhandled Windows exception"));
     }
     0 // EXCEPTION_CONTINUE_SEARCH
 }
@@ -67,7 +93,8 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        log_msg("=== Voice Control started ===");
+        let main_tid = GetCurrentThreadId();
+        log_msg(&format!("=== Voice Control started [main_tid={main_tid}] ==="));
 
         let blocklist = safety::load_blocklist(&app_dir().join("blocklist.json"));
         let config = actions::load_config(&app_dir().join("commands.json"));
