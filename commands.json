@@ -1,0 +1,5 @@
+{
+  "hold_threshold_ms": 300,
+  "hybrid_microsoft_online": true,
+  "commands": []
+}
