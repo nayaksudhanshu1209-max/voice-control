@@ -5,7 +5,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use windows::core::HSTRING;
 use windows::Foundation::TypedEventHandler;
+use windows::Globalization::Language;
 use windows::Media::SpeechRecognition::{
     SpeechContinuousRecognitionCompletedEventArgs,
     SpeechContinuousRecognitionResultGeneratedEventArgs, SpeechContinuousRecognitionSession,
@@ -37,15 +39,23 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
         let app_index = actions::build_app_index();
         log_msg(&format!("Indexed {} Start Menu apps.", app_index.len()));
 
+        if !config.hybrid_microsoft_online {
+            log_msg("hybrid_microsoft_online is false in commands.json; WinRT online speech disabled.");
+        }
+
         let buffer = Arc::new(Mutex::new(TranscriptBuffer::default()));
         let session_done = Arc::new(AtomicBool::new(true));
-        let mut engine = init_recognizer(Arc::clone(&buffer), Arc::clone(&session_done));
+        let mut engine = if config.hybrid_microsoft_online {
+            init_recognizer(Arc::clone(&buffer), Arc::clone(&session_done))
+        } else {
+            None
+        };
         let mut listening = false;
 
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 VoiceCmd::Start => {
-                    if listening {
+                    if listening || !config.hybrid_microsoft_online {
                         continue;
                     }
                     if engine.is_none() {
@@ -61,13 +71,16 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                         match session.StartAsync().and_then(|op| op.get()) {
                             Ok(()) => {
                                 listening = true;
-                                log_msg("Listening started...");
+                                log_msg("Listening started (mic active)...");
                             }
                             Err(e) => {
                                 session_done.store(true, Ordering::SeqCst);
-                                log_msg(&format!(
-                                    "Speech StartAsync failed ({e}). Enable Settings -> Privacy -> Speech (Online speech recognition) & Microphone."
-                                ));
+                                let code = e.code().0 as u32;
+                                if code == 0x80045509 {
+                                    log_msg("Speech blocked (0x80045509): Turn ON Settings -> Privacy -> Speech -> Online speech recognition.");
+                                } else {
+                                    log_msg(&format!("Speech StartAsync failed (0x{code:08X}): {e}"));
+                                }
                                 engine = None;
                             }
                         }
@@ -86,7 +99,7 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                         }
                     }
 
-                    // Wait up to 1.5s for Microsoft's final transcript & Completed event
+                    // Wait up to 1.5s for final transcript & Completed event
                     for _ in 0..50 {
                         if session_done.load(Ordering::SeqCst) {
                             break;
@@ -144,22 +157,71 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
     tx
 }
 
-fn init_recognizer(
-    buffer: Arc<Mutex<TranscriptBuffer>>,
-    session_done: Arc<AtomicBool>,
-) -> Option<(SpeechRecognizer, SpeechContinuousRecognitionSession)> {
-    let recognizer = match SpeechRecognizer::new() {
+fn create_and_compile_recognizer() -> Option<SpeechRecognizer> {
+    if let Ok(sys_lang) = SpeechRecognizer::SystemSpeechLanguage() {
+        if let Ok(tag) = sys_lang.LanguageTag() {
+            log_msg(&format!("System speech language: {tag}"));
+        }
+    }
+
+    // Try system default speech language first
+    if let Ok(rec) = SpeechRecognizer::new() {
+        match rec.CompileConstraintsAsync().and_then(|op| op.get()) {
+            Ok(res) => {
+                let status = res.Status().unwrap_or(SpeechRecognitionResultStatus::Unknown);
+                if status == SpeechRecognitionResultStatus::Success {
+                    return Some(rec);
+                }
+                log_msg(&format!(
+                    "Default language compile status: {} — falling back to en-US.",
+                    status_name(status)
+                ));
+            }
+            Err(e) => {
+                log_msg(&format!(
+                    "Default language compile failed (0x{:08X}): {e} — falling back to en-US.",
+                    e.code().0 as u32
+                ));
+            }
+        }
+    }
+
+    // Fallback: explicitly create an en-US recognizer
+    let lang = Language::CreateLanguage(&HSTRING::from("en-US")).ok()?;
+    let rec = match SpeechRecognizer::Create(&lang) {
         Ok(r) => r,
         Err(e) => {
-            log_msg(&format!("Failed to create SpeechRecognizer: {e}"));
+            log_msg(&format!("Failed to create en-US SpeechRecognizer: {e}"));
             return None;
         }
     };
 
-    if let Err(e) = recognizer.CompileConstraintsAsync().and_then(|op| op.get()) {
-        log_msg(&format!("CompileConstraintsAsync failed: {e}"));
-        return None;
+    match rec.CompileConstraintsAsync().and_then(|op| op.get()) {
+        Ok(res) => {
+            let status = res.Status().unwrap_or(SpeechRecognitionResultStatus::Unknown);
+            if status == SpeechRecognitionResultStatus::Success {
+                log_msg("Compiled en-US speech recognizer successfully.");
+                Some(rec)
+            } else {
+                log_msg(&format!("en-US compile failed: {}", status_name(status)));
+                None
+            }
+        }
+        Err(e) => {
+            log_msg(&format!(
+                "en-US CompileConstraintsAsync error (0x{:08X}): {e}",
+                e.code().0 as u32
+            ));
+            None
+        }
     }
+}
+
+fn init_recognizer(
+    buffer: Arc<Mutex<TranscriptBuffer>>,
+    session_done: Arc<AtomicBool>,
+) -> Option<(SpeechRecognizer, SpeechContinuousRecognitionSession)> {
+    let recognizer = create_and_compile_recognizer()?;
 
     let session = match recognizer.ContinuousRecognitionSession() {
         Ok(s) => s,
@@ -169,7 +231,6 @@ fn init_recognizer(
         }
     };
 
-    // Finalized speech chunks
     let buf_final = Arc::clone(&buffer);
     let _ = session.ResultGenerated(&TypedEventHandler::<
         SpeechContinuousRecognitionSession,
@@ -192,7 +253,6 @@ fn init_recognizer(
         Ok(())
     }));
 
-    // Live hypothesis while speaking
     let buf_hyp = Arc::clone(&buffer);
     let _ = recognizer.HypothesisGenerated(&TypedEventHandler::<
         SpeechRecognizer,
@@ -214,7 +274,6 @@ fn init_recognizer(
         Ok(())
     }));
 
-    // Session completion & silent-error reporting
     let done_flag = Arc::clone(&session_done);
     let _ = session.Completed(&TypedEventHandler::<
         SpeechContinuousRecognitionSession,
