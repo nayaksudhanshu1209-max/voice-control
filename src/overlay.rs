@@ -3,8 +3,8 @@ use crate::log_msg;
 use crate::safety::{is_safe_to_listen, Blocklist};
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
     DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject,
@@ -13,18 +13,28 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    RegisterClassExW, SetLayeredWindowAttributes, SetTimer, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP,
-    WM_DESTROY, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, ShowWindow, SystemParametersInfoW,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDI_APPLICATION,
+    LWA_ALPHA, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub const WM_APP_CTRL_DOWN: u32 = WM_APP + 1;
 pub const WM_APP_CTRL_UP: u32 = WM_APP + 2;
 pub const WM_APP_CTRL_CANCEL: u32 = WM_APP + 3;
+const WM_APP_TRAY: u32 = WM_APP + 10;
+
+const TRAY_ICON_ID: u32 = 1;
+const IDM_EXIT: usize = 1001;
 
 const TIMER_THRESHOLD: usize = 1;
 const TIMER_HIDE_BLOCKED: usize = 2;
@@ -46,14 +56,20 @@ pub fn create_overlay(blocklist: Blocklist) -> windows::core::Result<HWND> {
     let _ = BLOCKLIST.set(blocklist);
 
     unsafe {
-        let hinstance = GetModuleHandleW(None)?;
+        let hmodule = GetModuleHandleW(None)?;
+        let hinstance = HINSTANCE::from(hmodule);
         let class_name = w!("VoiceControlMicPill");
+
+        let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance.into(),
+            hInstance: hinstance,
+            hIcon: app_icon,
+            hIconSm: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: class_name,
             ..Default::default()
@@ -82,12 +98,67 @@ pub fn create_overlay(blocklist: Blocklist) -> windows::core::Result<HWND> {
             None,
         )?;
 
-        // Rounded pill shape + translucent alpha (works identically on Win 10 & 11)
         let rgn = CreateRoundRectRgn(0, 0, PILL_WIDTH + 1, PILL_HEIGHT + 1, PILL_HEIGHT, PILL_HEIGHT);
         SetWindowRgn(hwnd, rgn, true);
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 232, LWA_ALPHA)?;
 
+        add_tray_icon(hwnd, app_icon);
+
         Ok(hwnd)
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, hicon: windows::Win32::UI::WindowsAndMessaging::HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: hicon,
+        ..Default::default()
+    };
+
+    let tip = "Voice Control (Hold Ctrl to speak)";
+    for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
+        nid.szTip[i] = ch;
+    }
+
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+pub fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    if let Ok(menu) = CreatePopupMenu() {
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Voice Control — Running"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+        }
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -123,6 +194,22 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+
+        WM_APP_TRAY => {
+            let event = lparam.0 as u32;
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                show_tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+
+        WM_COMMAND => {
+            if (wparam.0 & 0xFFFF) == IDM_EXIT {
+                remove_tray_icon(hwnd);
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
 
         WM_APP_CTRL_DOWN => {
             let _ = KillTimer(hwnd, TIMER_HIDE_BLOCKED);
@@ -184,7 +271,6 @@ unsafe extern "system" fn wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
 
-            // Dark pill background
             let bg_brush = CreateSolidBrush(COLORREF(0x001E1918));
             let rect = RECT {
                 left: 0,
@@ -195,21 +281,17 @@ unsafe extern "system" fn wnd_proc(
             FillRect(hdc, &rect, bg_brush);
             let _ = DeleteObject(bg_brush);
 
-            // Accent color: Cyan for Listening, Red for Blocked
             let (accent, label) = match OVERLAY_STATE {
                 OverlayState::Blocked => (COLORREF(0x004444EF), "Blocked"),
                 _ => (COLORREF(0x00F8BD38), "Listening..."),
             };
 
-            // Draw minimalist vector microphone icon on the left
             let mic_brush = CreateSolidBrush(accent);
             let mic_pen = CreatePen(PS_SOLID, 2, accent);
             let old_brush = SelectObject(hdc, mic_brush);
             let old_pen = SelectObject(hdc, mic_pen);
 
-            // Mic capsule
             let _ = RoundRect(hdc, 22, 11, 32, 26, 8, 8);
-            // Mic stem & base
             let _ = MoveToEx(hdc, 27, 26, None);
             let _ = LineTo(hdc, 27, 33);
             let _ = MoveToEx(hdc, 21, 33, None);
@@ -220,7 +302,6 @@ unsafe extern "system" fn wnd_proc(
             let _ = DeleteObject(mic_brush);
             let _ = DeleteObject(mic_pen);
 
-            // Draw label text
             let font = CreateFontW(
                 18,
                 0,
@@ -233,7 +314,7 @@ unsafe extern "system" fn wnd_proc(
                 DEFAULT_CHARSET.0 as u32,
                 OUT_DEFAULT_PRECIS.0 as u32,
                 CLIP_DEFAULT_PRECIS.0 as u32,
-                5, // CLEARTYPE_QUALITY
+                5,
                 (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
                 w!("Segoe UI"),
             );
@@ -261,7 +342,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
-        WM_DESTROY => LRESULT(0),
+        WM_DESTROY => {
+            remove_tray_icon(hwnd);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

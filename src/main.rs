@@ -28,12 +28,11 @@ pub fn log_msg(msg: &str) {
 
 fn main() {
     unsafe {
-        // Works on Windows 10 (1703+) and Windows 11; safely ignored if unsupported
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    log_msg("=== Voice Control Phase 1 started ===");
+    log_msg("=== Voice Control started ===");
 
     let blocklist = safety::load_blocklist(&app_dir().join("blocklist.json"));
 
@@ -49,11 +48,13 @@ fn main() {
         Ok(h) => h,
         Err(e) => {
             log_msg(&format!("Fatal keyboard hook error: {e}"));
+            overlay::remove_tray_icon(overlay_hwnd);
             return;
         }
     };
 
     overlay::run_message_loop();
+    overlay::remove_tray_icon(overlay_hwnd);
     hotkey::remove_hook(hook);
     log_msg("=== Voice Control exited cleanly ===");
 }
