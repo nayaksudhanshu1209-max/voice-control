@@ -1,13 +1,15 @@
 use crate::actions::{self, AppConfig};
 use crate::log_msg;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::SpeechRecognition::{
+    SpeechContinuousRecognitionCompletedEventArgs,
     SpeechContinuousRecognitionResultGeneratedEventArgs, SpeechContinuousRecognitionSession,
-    SpeechRecognitionHypothesisGeneratedEventArgs, SpeechRecognizer,
+    SpeechRecognitionHypothesisGeneratedEventArgs, SpeechRecognitionResultStatus, SpeechRecognizer,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
@@ -36,7 +38,8 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
         log_msg(&format!("Indexed {} Start Menu apps.", app_index.len()));
 
         let buffer = Arc::new(Mutex::new(TranscriptBuffer::default()));
-        let mut engine = init_recognizer(Arc::clone(&buffer));
+        let session_done = Arc::new(AtomicBool::new(true));
+        let mut engine = init_recognizer(Arc::clone(&buffer), Arc::clone(&session_done));
         let mut listening = false;
 
         while let Ok(cmd) = rx.recv() {
@@ -46,20 +49,24 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                         continue;
                     }
                     if engine.is_none() {
-                        engine = init_recognizer(Arc::clone(&buffer));
+                        engine = init_recognizer(Arc::clone(&buffer), Arc::clone(&session_done));
                     }
                     if let Some((_, ref session)) = engine {
                         if let Ok(mut b) = buffer.lock() {
                             b.finalized.clear();
                             b.hypothesis.clear();
                         }
+                        session_done.store(false, Ordering::SeqCst);
+
                         match session.StartAsync().and_then(|op| op.get()) {
                             Ok(()) => {
                                 listening = true;
+                                log_msg("Listening started...");
                             }
                             Err(e) => {
+                                session_done.store(true, Ordering::SeqCst);
                                 log_msg(&format!(
-                                    "Speech StartAsync failed: {e}. Check Settings -> Privacy & security -> Speech -> Online speech recognition."
+                                    "Speech StartAsync failed ({e}). Enable Settings -> Privacy -> Speech (Online speech recognition) & Microphone."
                                 ));
                                 engine = None;
                             }
@@ -72,11 +79,20 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                         continue;
                     }
                     listening = false;
+
                     if let Some((_, ref session)) = engine {
-                        let _ = session.StopAsync().and_then(|op| op.get());
+                        if let Err(e) = session.StopAsync().and_then(|op| op.get()) {
+                            log_msg(&format!("Speech StopAsync error: {e}"));
+                        }
                     }
-                    // Allow final ResultGenerated event to flush
-                    thread::sleep(Duration::from_millis(120));
+
+                    // Wait up to 1.5s for Microsoft's final transcript & Completed event
+                    for _ in 0..50 {
+                        if session_done.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(30));
+                    }
 
                     let spoken = if let Ok(mut b) = buffer.lock() {
                         let text = if !b.finalized.is_empty() {
@@ -94,6 +110,8 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                     if !spoken.is_empty() {
                         log_msg(&format!("Heard: \"{spoken}\""));
                         actions::execute_command(&spoken, &config, &app_index);
+                    } else {
+                        log_msg("Listening stopped: nothing recognized.");
                     }
                 }
 
@@ -104,6 +122,7 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                             let _ = session.CancelAsync().and_then(|op| op.get());
                         }
                     }
+                    session_done.store(true, Ordering::SeqCst);
                     if let Ok(mut b) = buffer.lock() {
                         b.finalized.clear();
                         b.hypothesis.clear();
@@ -127,6 +146,7 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
 
 fn init_recognizer(
     buffer: Arc<Mutex<TranscriptBuffer>>,
+    session_done: Arc<AtomicBool>,
 ) -> Option<(SpeechRecognizer, SpeechContinuousRecognitionSession)> {
     let recognizer = match SpeechRecognizer::new() {
         Ok(r) => r,
@@ -149,7 +169,7 @@ fn init_recognizer(
         }
     };
 
-    // Capture finalized speech chunks
+    // Finalized speech chunks
     let buf_final = Arc::clone(&buffer);
     let _ = session.ResultGenerated(&TypedEventHandler::<
         SpeechContinuousRecognitionSession,
@@ -160,6 +180,7 @@ fn init_recognizer(
                 if let Ok(txt) = res.Text() {
                     let s = txt.to_string();
                     if !s.trim().is_empty() {
+                        log_msg(&format!("Final chunk: \"{s}\""));
                         if let Ok(mut b) = buf_final.lock() {
                             b.finalized.push(s);
                             b.hypothesis.clear();
@@ -171,7 +192,7 @@ fn init_recognizer(
         Ok(())
     }));
 
-    // Capture live hypothesis so quick releases never drop short commands
+    // Live hypothesis while speaking
     let buf_hyp = Arc::clone(&buffer);
     let _ = recognizer.HypothesisGenerated(&TypedEventHandler::<
         SpeechRecognizer,
@@ -182,6 +203,7 @@ fn init_recognizer(
                 if let Ok(txt) = hyp.Text() {
                     let s = txt.to_string();
                     if !s.trim().is_empty() {
+                        log_msg(&format!("Partial: \"{s}\""));
                         if let Ok(mut b) = buf_hyp.lock() {
                             b.hypothesis = s;
                         }
@@ -192,6 +214,37 @@ fn init_recognizer(
         Ok(())
     }));
 
+    // Session completion & silent-error reporting
+    let done_flag = Arc::clone(&session_done);
+    let _ = session.Completed(&TypedEventHandler::<
+        SpeechContinuousRecognitionSession,
+        SpeechContinuousRecognitionCompletedEventArgs,
+    >::new(move |_, args| {
+        done_flag.store(true, Ordering::SeqCst);
+        if let Some(a) = args {
+            if let Ok(status) = a.Status() {
+                log_msg(&format!("Session completed: {}", status_name(status)));
+            }
+        }
+        Ok(())
+    }));
+
     log_msg("Microsoft SpeechRecognizer ready.");
     Some((recognizer, session))
+}
+
+fn status_name(s: SpeechRecognitionResultStatus) -> &'static str {
+    match s {
+        SpeechRecognitionResultStatus::Success => "Success",
+        SpeechRecognitionResultStatus::TopicLanguageNotSupported => "TopicLanguageNotSupported",
+        SpeechRecognitionResultStatus::GrammarLanguageMismatch => "GrammarLanguageMismatch",
+        SpeechRecognitionResultStatus::GrammarCompilationFailure => "GrammarCompilationFailure",
+        SpeechRecognitionResultStatus::AudioQualityFailure => "AudioQualityFailure",
+        SpeechRecognitionResultStatus::UserCanceled => "UserCanceled",
+        SpeechRecognitionResultStatus::TimeoutExceeded => "TimeoutExceeded",
+        SpeechRecognitionResultStatus::PauseLimitExceeded => "PauseLimitExceeded",
+        SpeechRecognitionResultStatus::NetworkFailure => "NetworkFailure",
+        SpeechRecognitionResultStatus::MicrophoneUnavailable => "MicrophoneUnavailable",
+        _ => "Unknown",
+    }
 }
