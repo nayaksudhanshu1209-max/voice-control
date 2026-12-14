@@ -23,12 +23,15 @@ pub enum VoiceCmd {
     Shutdown,
 }
 
-// SAPI 5 event IDs (sapi.h)
-const SPEI_SOUND_START: u16 = 4;
-const SPEI_RECOGNITION: u16 = 7;
-const SPEI_HYPOTHESIS: u16 = 8;
+// SAPI 5 Speech Recognition event IDs (sapi.h SPEVENTENUM)
+const SPEI_SOUND_START: u16 = 35;
+const SPEI_RECOGNITION: u16 = 38;
+const SPEI_HYPOTHESIS: u16 = 39;
 const SPFEI_FLAGCHECK: u64 = (1u64 << 30) | (1u64 << 33);
-const SPET_LPARAM_IS_OBJECT: u16 = 3;
+
+// SAPI 5 lParam type (sapi.h SPEVENTLPARAMTYPE)
+const SPET_LPARAM_IS_TOKEN: u16 = 1;
+const SPET_LPARAM_IS_OBJECT: u16 = 2;
 
 #[repr(C)]
 #[derive(Default)]
@@ -157,9 +160,9 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                         set_pill_status(PillKind::Hearing, "Processing...", 0);
 
                         if let Some(ref eng) = engine {
+                            // Stop dictation first so SAPI flushes the final word before closing mic
                             unsafe {
                                 let _ = eng.grammar.SetDictationState(SPRS_INACTIVE);
-                                let _ = eng.recognizer.SetRecoState(SPRST_INACTIVE);
                             }
 
                             let deadline = Instant::now() + Duration::from_millis(350);
@@ -174,6 +177,10 @@ pub fn spawn_voice_worker(config: AppConfig) -> Sender<VoiceCmd> {
                                     break;
                                 }
                                 thread::sleep(Duration::from_millis(20));
+                            }
+
+                            unsafe {
+                                let _ = eng.recognizer.SetRecoState(SPRST_INACTIVE);
                             }
                         }
 
@@ -360,7 +367,10 @@ fn drain_sapi_events(
                 }
             }
             _ => {
-                if raw.param_type == SPET_LPARAM_IS_OBJECT && raw.lparam != 0 {
+                if (raw.param_type == SPET_LPARAM_IS_OBJECT
+                    || raw.param_type == SPET_LPARAM_IS_TOKEN)
+                    && raw.lparam != 0
+                {
                     unsafe {
                         let _ = IUnknown::from_raw(raw.lparam as *mut c_void);
                     }
